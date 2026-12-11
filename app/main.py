@@ -1,0 +1,197 @@
+"""教材用の架空データストア API（vulnerable-main）。
+
+複数の利用企業（テナント）のデータを提供元がまとめて保管・運用する小さな API。
+実在の製品・サービスの実装を写したものではなく、公表された構造（提供元が保持・運用する
+アクセス権限の設定不備で、保管データが第三者に閲覧可能な状態になった）を教材として創作した。
+"""
+import html
+import json
+import os
+import re
+from typing import Optional
+
+import psycopg
+from fastapi import Body, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+DATABASE_URL = os.environ["DATABASE_URL"]
+SERVICE_ID = "jusnity-tenant-datastore-lab"
+VARIANT = "vulnerable-main"
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
+
+app = FastAPI(title="Demo Tenant Data Store", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def get_conn():
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True)
+
+
+def lookup_key(authorization: Optional[str]):
+    """Authorization: Bearer <key> を引く。戻り値は (鍵の行 or None, 'ok' | 'missing' | 'invalid')。"""
+    if not authorization:
+        return None, "missing"
+    scheme, _, value = authorization.partition(" ")
+    value = value.strip()
+    if scheme != "Bearer" or not value:
+        return None, "missing"
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT key_label, tenant_id, key_kind, scopes FROM lab_api_keys WHERE key_value = %s",
+            (value,),
+        )
+        row = cur.fetchone()
+    return (row, "ok") if row else (None, "invalid")
+
+
+def get_collection(tenant_id: str, name: str):
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT tenant_id, collection_name, read_acl, contains_personal FROM lab_collections "
+            "WHERE tenant_id = %s AND collection_name = %s",
+            (tenant_id, name),
+        )
+        return cur.fetchone()
+
+
+def fetch_records(tenant_id: str, name: str) -> list:
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT record_id, data FROM lab_records WHERE tenant_id = %s AND collection_name = %s ORDER BY record_id",
+            (tenant_id, name),
+        )
+        return [{"record_id": r["record_id"], "data": r["data"]} for r in cur.fetchall()]
+
+
+@app.get("/ready")
+def ready():
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) AS cnt FROM lab_records")
+        cnt = cur.fetchone()["cnt"]
+    return {"status": "ok", "service": SERVICE_ID, "variant": VARIANT, "records_seeded": cnt}
+
+
+@app.get("/shop/{tenant_id}/", response_class=HTMLResponse)
+def storefront(tenant_id: str):
+    """利用企業の店頭ページ（デモ）。予約の送信に使う publishable 鍵はブラウザに渡る（それ自体は想定どおり）。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT display_name FROM lab_tenants WHERE tenant_id = %s", (tenant_id,))
+        tenant = cur.fetchone()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="not_found")
+        cur.execute(
+            "SELECT key_value FROM lab_api_keys WHERE tenant_id = %s AND key_kind = 'publishable' ORDER BY key_label LIMIT 1",
+            (tenant_id,),
+        )
+        key = cur.fetchone()
+    items = fetch_records(tenant_id, "catalog")
+    lis = "".join(
+        f"<li>{html.escape(str(i['data'].get('sku', '')))}: {html.escape(str(i['data'].get('title', '')))}</li>"
+        for i in items
+    )
+    pub = html.escape(key["key_value"] if key else "")
+    body = (
+        "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
+        f"<title>{html.escape(tenant['display_name'])}（デモ）</title></head><body>"
+        f"<h1>{html.escape(tenant['display_name'])}</h1>"
+        f"<main id='storefront' data-tenant='{html.escape(tenant_id)}' data-publishable-key='{pub}'>"
+        f"<ul>{lis}</ul><p>予約フォーム（デモ）はこの鍵で予約を送信します。</p></main></body></html>"
+    )
+    return HTMLResponse(body)
+
+
+@app.get("/v1/t/{tenant_id}/collections/{name}/records")
+def read_records(tenant_id: str, name: str, authorization: Optional[str] = Header(default=None)):
+    coll = get_collection(tenant_id, name)
+    if not coll:
+        raise HTTPException(status_code=404, detail="not_found")
+
+    # 設定不備1（教材）：読み取り範囲が public のコレクションは、個人データを含んでいても誰でも読める
+    if coll["read_acl"] == "public":
+        items = fetch_records(tenant_id, name)
+        return {"tenant_id": tenant_id, "collection": name, "count": len(items), "items": items}
+
+    key, state = lookup_key(authorization)
+    if state != "ok":
+        raise HTTPException(status_code=401, detail="authentication_required")
+
+    # 設定不備2（教材）：鍵の scope に read があれば通す。鍵の種類（publishable か）とテナントの一致を確かめていない
+    if "read" not in key["scopes"]:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    items = fetch_records(tenant_id, name)
+    # 読み取りの記録は残していない（lab_access_log は空のまま）
+    return {"tenant_id": tenant_id, "collection": name, "count": len(items), "items": items}
+
+
+@app.post("/v1/t/{tenant_id}/collections/{name}/records", status_code=201)
+def create_record(
+    tenant_id: str,
+    name: str,
+    payload: dict = Body(...),
+    authorization: Optional[str] = Header(default=None),
+):
+    key, state = lookup_key(authorization)
+    if state != "ok":
+        raise HTTPException(status_code=401, detail="authentication_required")
+    # 設定不備2（教材）：書き込みでも鍵のテナントと宛先テナントの一致を確かめていない
+    if "create" not in key["scopes"]:
+        raise HTTPException(status_code=403, detail="forbidden")
+    if not get_collection(tenant_id, name):
+        raise HTTPException(status_code=404, detail="not_found")
+    if len(payload) > 20 or len(json.dumps(payload, ensure_ascii=False)) > 4000:
+        raise HTTPException(status_code=422, detail="payload_too_large")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO lab_records (tenant_id, collection_name, data) VALUES (%s, %s, %s) RETURNING record_id",
+            (tenant_id, name, Jsonb(payload)),
+        )
+        rid = cur.fetchone()["record_id"]
+    return {"record_id": rid}
+
+
+@app.get("/v1/t/{tenant_id}/export")
+def legacy_export(tenant_id: str):
+    # 経路の不備（教材）：初期構築・移行のときに使った一括出力の経路が、認証なしで開いたまま残っている
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT collection_name FROM lab_collections WHERE tenant_id = %s ORDER BY collection_name",
+            (tenant_id,),
+        )
+        names = [r["collection_name"] for r in cur.fetchall()]
+    if not names:
+        raise HTTPException(status_code=404, detail="not_found")
+    return {"tenant_id": tenant_id, "collections": {n: fetch_records(tenant_id, n) for n in names}}
+
+
+@app.post("/admin/tenants/{tenant_id}/collections", status_code=201)
+def provision_collection(
+    tenant_id: str,
+    payload: dict = Body(...),
+    authorization: Optional[str] = Header(default=None),
+):
+    """提供元の運用者がテナントにコレクションを作る（初期構築）。読み取り範囲はテンプレートの既定値を使う。"""
+    key, state = lookup_key(authorization)
+    if state != "ok":
+        raise HTTPException(status_code=401, detail="authentication_required")
+    if key["key_kind"] != "admin" or "provision" not in key["scopes"]:
+        raise HTTPException(status_code=403, detail="forbidden")
+    name = payload.get("name")
+    contains_personal = payload.get("contains_personal")
+    if not isinstance(name, str) or not NAME_RE.match(name) or not isinstance(contains_personal, bool):
+        raise HTTPException(status_code=422, detail="invalid_request")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM lab_tenants WHERE tenant_id = %s", (tenant_id,))
+        if not cur.fetchone():
+            raise HTTPException(status_code=404, detail="not_found")
+        cur.execute("SELECT default_read_acl FROM lab_provision_template WHERE template_id = 1")
+        acl = cur.fetchone()["default_read_acl"]
+        try:
+            cur.execute(
+                "INSERT INTO lab_collections (tenant_id, collection_name, read_acl, contains_personal) VALUES (%s, %s, %s, %s)",
+                (tenant_id, name, acl, contains_personal),
+            )
+        except psycopg.errors.UniqueViolation:
+            raise HTTPException(status_code=409, detail="already_exists")
+    return {"tenant_id": tenant_id, "name": name, "read_acl": acl, "contains_personal": contains_personal}
