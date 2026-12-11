@@ -53,7 +53,7 @@
 
 - **OS / シェル**：macOS / Linux（Windows は WSL2）。`bash`、`curl`、`python3`（標準ライブラリのみ）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降を推奨（`docker version --format '{{.Server.Version}}'`）
-- **ポート**：環境変数 `LAB_PORT`（既定 `23520`）と `LAB_DIRECT_PORT`（既定 `23521`、`main` のみ）で変更できます。`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に同じ値を渡してください。
+- **ポート**：環境変数 `LAB_PORT`（既定 `23520`）と `LAB_DIRECT_PORT`（既定 `23521`、`main` の直通ポート指定および `solution` の `verify_fixed.sh` での接続拒否確認に使用）で変更できます。`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に同じ値を渡してください。
 - 初回の `docker compose up --build` では Python パッケージ（`app/requirements.txt`）を取得するためインターネット接続が必要です。
 
 ## 演習の手順
