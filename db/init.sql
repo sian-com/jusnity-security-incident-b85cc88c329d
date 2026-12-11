@@ -42,7 +42,7 @@ CREATE TABLE lab_api_keys (
     scopes    TEXT[] NOT NULL
 );
 
--- 読み取りの記録（main では用意されているが、アプリは何も書き込まない）
+-- 読み取りの記録（許可・拒否の両方。個人データの中身や鍵の値は入れない）
 CREATE TABLE lab_access_log (
     log_id          BIGSERIAL PRIMARY KEY,
     logged_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -57,15 +57,14 @@ INSERT INTO lab_tenants (tenant_id, display_name) VALUES
     ('shop-a', 'デモ物販ショップA'),
     ('shop-b', 'デモ物販ショップB');
 
--- 設定不備1（教材）：初期構築テンプレートの既定が「誰でも読める（public）」になっている
-INSERT INTO lab_provision_template (template_id, default_read_acl) VALUES (1, 'public');
+-- 修正（層1）：初期構築テンプレートの既定は private。公開してよいコレクションだけを明示して public にする
+INSERT INTO lab_provision_template (template_id, default_read_acl) VALUES (1, 'private');
 
 INSERT INTO lab_collections (tenant_id, collection_name, read_acl, contains_personal) VALUES
-    -- shop-a の予約データは初期構築のまま public で、第三者に閲覧可能な状態
-    ('shop-a', 'orders',  'public',  TRUE),
+    -- 修正（層1）：個人データを含む予約データは private
+    ('shop-a', 'orders',  'private', TRUE),
     -- 商品一覧は本来公開してよいデータ（正常系として公開のまま残す）
     ('shop-a', 'catalog', 'public',  FALSE),
-    -- shop-b の予約データは private に直されているが、鍵の権限（設定不備2）が残っている
     ('shop-b', 'orders',  'private', TRUE),
     ('shop-b', 'catalog', 'public',  FALSE);
 
@@ -79,15 +78,19 @@ INSERT INTO lab_records (tenant_id, collection_name, data) VALUES
     ('shop-b', 'orders', '{"order_code": "B-0002", "name": "渡辺 健太", "phone": "090-0000-0022", "email": "kenta.watanabe@example.invalid", "reservation": "東京都サンプル区の会場で受け取り：サンプル大会記念品 ×3"}'),
     ('shop-b', 'catalog', '{"sku": "SAMPLE-M01", "title": "サンプル記念品", "price": 1500}');
 
--- 設定不備2（教材）：店頭ページに埋め込む publishable 鍵に read の権限まで付いている
+-- 修正（層2）：店頭ページに埋め込む publishable 鍵は create だけ。読み取りは各テナントの server 鍵に限る
 INSERT INTO lab_api_keys (key_label, key_value, tenant_id, key_kind, scopes) VALUES
-    ('shop-a-storefront', 'demo_pub_shop_a', 'shop-a', 'publishable', ARRAY['create', 'read']),
+    ('shop-a-storefront', 'demo_pub_shop_a', 'shop-a', 'publishable', ARRAY['create']),
     ('shop-a-server',     'demo_srv_shop_a', 'shop-a', 'server',      ARRAY['read', 'create']),
-    ('shop-b-storefront', 'demo_pub_shop_b', 'shop-b', 'publishable', ARRAY['create', 'read']),
+    ('shop-b-storefront', 'demo_pub_shop_b', 'shop-b', 'publishable', ARRAY['create']),
     ('shop-b-server',     'demo_srv_shop_b', 'shop-b', 'server',      ARRAY['read', 'create']),
     ('ops-console',       'demo_ops_admin',  NULL,     'admin',       ARRAY['provision']);
 
 GRANT CONNECT ON DATABASE lab_datastore TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- 修正（層4）：アプリの接続ロールは必要な操作だけ。UPDATE / DELETE は一切持たない。
+-- lab_access_log には INSERT だけを許し、読み取り・書き換え・削除はできない（記録の改ざん防止）
+GRANT SELECT ON lab_tenants, lab_provision_template, lab_collections, lab_records, lab_api_keys TO lab_app;
+GRANT INSERT ON lab_collections, lab_records TO lab_app;
+GRANT INSERT ON lab_access_log TO lab_app;
+GRANT USAGE ON SEQUENCE lab_records_record_id_seq, lab_access_log_log_id_seq TO lab_app;

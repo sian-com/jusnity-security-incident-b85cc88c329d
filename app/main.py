@@ -1,4 +1,4 @@
-"""教材用の架空データストア API（vulnerable-main）。
+"""教材用の架空データストア API（hardened-solution）。
 
 複数の利用企業（テナント）のデータを提供元がまとめて保管・運用する小さな API。
 実在の製品・サービスの実装を写したものではなく、公表された構造（提供元が保持・運用する
@@ -18,10 +18,18 @@ from psycopg.types.json import Jsonb
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-tenant-datastore-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 
 app = FastAPI(title="Demo Tenant Data Store", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def no_store_for_data(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith(("/v1/", "/admin/")):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def get_conn():
@@ -53,6 +61,23 @@ def get_collection(tenant_id: str, name: str):
             (tenant_id, name),
         )
         return cur.fetchone()
+
+
+def actor_of(key, state: str) -> str:
+    """記録に残す呼び出し元の名前。鍵の値そのものは残さず、鍵のラベルだけを使う。"""
+    if state == "ok":
+        return key["key_label"]
+    return "anonymous" if state == "missing" else "invalid_key"
+
+
+def write_access_log(tenant_id: str, name: str, actor: str, decision: str, returned_count: int) -> None:
+    """修正（層4）：読み取りの可否を記録する。個人データの中身・鍵の値は入れない。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO lab_access_log (tenant_id, collection_name, actor_label, decision, returned_count) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (tenant_id[:64], name[:64], actor, decision, returned_count),
+        )
 
 
 def fetch_records(tenant_id: str, name: str) -> list:
@@ -103,25 +128,29 @@ def storefront(tenant_id: str):
 
 @app.get("/v1/t/{tenant_id}/collections/{name}/records")
 def read_records(tenant_id: str, name: str, authorization: Optional[str] = Header(default=None)):
-    coll = get_collection(tenant_id, name)
-    if not coll:
-        raise HTTPException(status_code=404, detail="not_found")
-
-    # 設定不備1（教材）：読み取り範囲が public のコレクションは、個人データを含んでいても誰でも読める
-    if coll["read_acl"] == "public":
-        items = fetch_records(tenant_id, name)
-        return {"tenant_id": tenant_id, "collection": name, "count": len(items), "items": items}
-
     key, state = lookup_key(authorization)
-    if state != "ok":
+    actor = actor_of(key, state)
+    if state == "invalid":
+        write_access_log(tenant_id, name, actor, "denied_unauthenticated", 0)
         raise HTTPException(status_code=401, detail="authentication_required")
 
-    # 設定不備2（教材）：鍵の scope に read があれば通す。鍵の種類（publishable か）とテナントの一致を確かめていない
-    if "read" not in key["scopes"]:
-        raise HTTPException(status_code=403, detail="forbidden")
+    coll = get_collection(tenant_id, name)
+    if not coll:
+        write_access_log(tenant_id, name, actor, "denied_not_found", 0)
+        raise HTTPException(status_code=404, detail="not_found")
+
+    # 層1：public は「公開してよい」と明示したコレクションだけ（DB の設定。既定は private）
+    if coll["read_acl"] != "public":
+        if state != "ok":
+            write_access_log(tenant_id, name, actor, "denied_unauthenticated", 0)
+            raise HTTPException(status_code=401, detail="authentication_required")
+        # 修正（層2）：読めるのは同じテナントの server 鍵で、read の scope を持つものだけ
+        if key["key_kind"] != "server" or key["tenant_id"] != tenant_id or "read" not in key["scopes"]:
+            write_access_log(tenant_id, name, actor, "denied_forbidden", 0)
+            raise HTTPException(status_code=403, detail="forbidden")
 
     items = fetch_records(tenant_id, name)
-    # 読み取りの記録は残していない（lab_access_log は空のまま）
+    write_access_log(tenant_id, name, actor, "allowed", len(items))
     return {"tenant_id": tenant_id, "collection": name, "count": len(items), "items": items}
 
 
@@ -135,8 +164,8 @@ def create_record(
     key, state = lookup_key(authorization)
     if state != "ok":
         raise HTTPException(status_code=401, detail="authentication_required")
-    # 設定不備2（教材）：書き込みでも鍵のテナントと宛先テナントの一致を確かめていない
-    if "create" not in key["scopes"]:
+    # 修正（層2）：書き込みも、鍵のテナントと宛先テナントが一致し create の scope を持つ場合だけ
+    if key["key_kind"] not in ("publishable", "server") or key["tenant_id"] != tenant_id or "create" not in key["scopes"]:
         raise HTTPException(status_code=403, detail="forbidden")
     if not get_collection(tenant_id, name):
         raise HTTPException(status_code=404, detail="not_found")
@@ -151,18 +180,7 @@ def create_record(
     return {"record_id": rid}
 
 
-@app.get("/v1/t/{tenant_id}/export")
-def legacy_export(tenant_id: str):
-    # 経路の不備（教材）：初期構築・移行のときに使った一括出力の経路が、認証なしで開いたまま残っている
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT collection_name FROM lab_collections WHERE tenant_id = %s ORDER BY collection_name",
-            (tenant_id,),
-        )
-        names = [r["collection_name"] for r in cur.fetchall()]
-    if not names:
-        raise HTTPException(status_code=404, detail="not_found")
-    return {"tenant_id": tenant_id, "collections": {n: fetch_records(tenant_id, n) for n in names}}
+# 修正（層3）：初期構築・移行用の一括出力経路（/v1/t/{tenant_id}/export）は削除した。
 
 
 @app.post("/admin/tenants/{tenant_id}/collections", status_code=201)

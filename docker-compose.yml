@@ -1,4 +1,4 @@
-name: jusnity-lab-d144-main
+name: jusnity-lab-d144-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_datastore"]
       interval: 2s
@@ -22,9 +24,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 経路の不備（教材）：ゲートウェイを通らないデータストア API の直通ポートがホスト側に開いたまま
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23521}:8000"
+    # 修正（層3）：直通ポートはホストに出さない。外からはゲートウェイ経由だけ
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +39,11 @@ services:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-23520}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    # DB はホストからも外部からも届かない内部ネットワークだけにつなぐ
+    internal: true
