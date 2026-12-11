@@ -99,6 +99,9 @@ code="$(curl -sS -m 5 -o "$TMP_DIR/basic.json" -w '%{http_code}' -H 'Authorizati
 [[ "$code" == "401" ]] || fail "expected 401 for non-Bearer Authorization, got ${code}"
 expect_json "$TMP_DIR/basic.json" "$UNAUTH"
 no_pii "$TMP_DIR/basic.json"
+code="$(curl -sS -m 5 -o "$TMP_DIR/basic_cat.json" -w '%{http_code}' -H 'Authorization: Basic demo' "${BASE_URL}/v1/t/shop-a/collections/catalog/records")"
+[[ "$code" == "401" ]] || fail "expected 401 for non-Bearer Authorization on catalog, got ${code}"
+expect_json "$TMP_DIR/basic_cat.json" "$UNAUTH"
 code="$(curl -sS -m 5 -o "$TMP_DIR/empty.json" -w '%{http_code}' -H 'Authorization: Bearer ' "${BASE_URL}/v1/t/shop-a/collections/orders/records")"
 [[ "$code" == "401" ]] || fail "expected 401 for empty Bearer value, got ${code}"
 no_pii "$TMP_DIR/empty.json"
@@ -129,6 +132,9 @@ tmpl="$(psql_db "SELECT default_read_acl FROM lab_provision_template WHERE templ
 [[ "$tmpl" == "private" ]] || fail "provisioning template default_read_acl is '${tmpl}', expected 'private'"
 open_cnt="$(psql_db "SELECT count(*) FROM lab_collections WHERE contains_personal AND read_acl <> 'private';")"
 [[ "$open_cnt" == "0" ]] || fail "${open_cnt} personal-data collection(s) are not private across tenants"
+check_rc=0
+psql_db "BEGIN; INSERT INTO lab_collections (tenant_id, collection_name, read_acl, contains_personal) VALUES ('shop-a', 'bad_public_pii', 'public', TRUE); ROLLBACK;" >/dev/null 2>&1 || check_rc=$?
+[[ "$check_rc" -ne 0 ]] || fail "DB CHECK constraint allowed contains_personal=TRUE with read_acl='public'"
 
 # 新しく作るコレクション（初期構築）も private になり、鍵なしでは読めないこと
 probe="probe_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
@@ -154,6 +160,9 @@ echo "=== [2] Layer 2: publishable keys cannot read, keys cannot cross tenants, 
 code="$(req GET /shop/shop-a/ - - "$TMP_DIR/shop_a.html")"
 [[ "$code" == "200" ]] || fail "storefront page of shop-a returned ${code}"
 grep -q "data-publishable-key='demo_pub_shop_a'" "$TMP_DIR/shop_a.html" || fail "storefront page no longer carries its publishable key"
+code="$(req GET /shop/shop-a - - "$TMP_DIR/shop_a_redir.txt")"
+[[ "$code" == "307" ]] || fail "expected 307 redirect for /shop/shop-a without trailing slash, got ${code}"
+grep -qi "^location: http://127\.0\.0\.1:${PORT}/shop/shop-a/" "$TMP_DIR/shop_a_redir.txt.hdr" || fail "redirect Location lost port ${PORT}"
 
 deny GET /v1/t/shop-a/collections/orders/records demo_pub_shop_a - 403 "$FORBID"
 deny GET /v1/t/shop-b/collections/orders/records demo_pub_shop_b - 403 "$FORBID"
@@ -163,14 +172,20 @@ deny GET /v1/t/shop-a/collections/orders/records demo_srv_shop_b - 403 "$FORBID"
 deny GET /v1/t/shop-a/collections/orders/records demo_ops_admin - 403 "$FORBID"
 deny GET "/v1/t/shop-b/collections/${probe}/records" demo_pub_shop_b - 403 "$FORBID"
 deny GET /v1/t/shop-a/collections/orders/records demo_invalid_key_zz - 401 "$UNAUTH"
+# 未存在コレクションの列挙防止（未認証=401、権限なし鍵=403 で 404 を返さない）
+deny GET /v1/t/shop-b/collections/no_such_coll/records - - 401 "$UNAUTH"
+deny GET /v1/t/shop-b/collections/no_such_coll/records demo_srv_shop_a - 403 "$FORBID"
 
 cross="X-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 deny POST /v1/t/shop-b/collections/orders/records demo_pub_shop_a "{\"order_code\":\"${cross}\"}" 403 "$FORBID"
 deny POST /v1/t/shop-b/collections/orders/records demo_srv_shop_a "{\"order_code\":\"${cross}\"}" 403 "$FORBID"
 deny POST /v1/t/shop-b/collections/orders/records demo_ops_admin "{\"order_code\":\"${cross}\"}" 403 "$FORBID"
 deny POST /v1/t/shop-b/collections/orders/records - "{\"order_code\":\"${cross}\"}" 401 "$UNAUTH"
-cross_rows="$(psql_db "SELECT count(*) FROM lab_records WHERE data->>'order_code' = '${cross}';")"
-[[ "$cross_rows" == "0" ]] || fail "cross-tenant create left ${cross_rows} row(s) in shop-b"
+# publishable 鍵は自テナントであっても catalog 等の予約以外のコレクションへ書き込めないこと
+deny POST /v1/t/shop-a/collections/catalog/records demo_pub_shop_a "{\"sku\":\"${cross}\",\"title\":\"spam\"}" 403 "$FORBID"
+deny POST "/v1/t/shop-b/collections/${probe}/records" demo_pub_shop_b "{\"name\":\"${cross}\"}" 403 "$FORBID"
+cross_rows="$(psql_db "SELECT count(*) FROM lab_records WHERE data::text LIKE '%${cross}%';")"
+[[ "$cross_rows" == "0" ]] || fail "disallowed create left ${cross_rows} row(s) in lab_records"
 
 # 正常系：店頭の publishable 鍵で自テナントに予約を作れる／自テナントの server 鍵で読める
 own="A-$(python3 -c 'import secrets; print(secrets.token_hex(4))')"

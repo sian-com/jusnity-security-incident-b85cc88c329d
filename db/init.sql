@@ -21,6 +21,7 @@ CREATE TABLE lab_collections (
     collection_name   TEXT NOT NULL,
     read_acl          TEXT NOT NULL CHECK (read_acl IN ('public', 'private')),
     contains_personal BOOLEAN NOT NULL,
+    CHECK (NOT (contains_personal AND read_acl = 'public')),
     PRIMARY KEY (tenant_id, collection_name)
 );
 

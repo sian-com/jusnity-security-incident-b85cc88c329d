@@ -38,12 +38,12 @@ def get_conn():
 
 def lookup_key(authorization: Optional[str]):
     """Authorization: Bearer <key> を引く。戻り値は (鍵の行 or None, 'ok' | 'missing' | 'invalid')。"""
-    if not authorization:
+    if authorization is None or not authorization.strip():
         return None, "missing"
-    scheme, _, value = authorization.partition(" ")
+    scheme, _, value = authorization.strip().partition(" ")
     value = value.strip()
     if scheme != "Bearer" or not value:
-        return None, "missing"
+        return None, "invalid"
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT key_label, tenant_id, key_kind, scopes FROM lab_api_keys WHERE key_value = %s",
@@ -135,19 +135,19 @@ def read_records(tenant_id: str, name: str, authorization: Optional[str] = Heade
         raise HTTPException(status_code=401, detail="authentication_required")
 
     coll = get_collection(tenant_id, name)
-    if not coll:
-        write_access_log(tenant_id, name, actor, "denied_not_found", 0)
-        raise HTTPException(status_code=404, detail="not_found")
-
-    # 層1：public は「公開してよい」と明示したコレクションだけ（DB の設定。既定は private）
-    if coll["read_acl"] != "public":
+    # 層1：public は「公開してよい（contains_personal = FALSE かつ read_acl = public）」と明示したコレクションだけ
+    is_public = bool(coll and coll["read_acl"] == "public" and not coll["contains_personal"])
+    if not is_public:
         if state != "ok":
             write_access_log(tenant_id, name, actor, "denied_unauthenticated", 0)
             raise HTTPException(status_code=401, detail="authentication_required")
-        # 修正（層2）：読めるのは同じテナントの server 鍵で、read の scope を持つものだけ
+        # 修正（層2）：読めるのは同じテナントの server 鍵で、read の scope を持つものだけ（未存在コレクションの列挙も防ぐ）
         if key["key_kind"] != "server" or key["tenant_id"] != tenant_id or "read" not in key["scopes"]:
             write_access_log(tenant_id, name, actor, "denied_forbidden", 0)
             raise HTTPException(status_code=403, detail="forbidden")
+        if not coll:
+            write_access_log(tenant_id, name, actor, "denied_not_found", 0)
+            raise HTTPException(status_code=404, detail="not_found")
 
     items = fetch_records(tenant_id, name)
     write_access_log(tenant_id, name, actor, "allowed", len(items))
@@ -164,8 +164,11 @@ def create_record(
     key, state = lookup_key(authorization)
     if state != "ok":
         raise HTTPException(status_code=401, detail="authentication_required")
-    # 修正（層2）：書き込みも、鍵のテナントと宛先テナントが一致し create の scope を持つ場合だけ
+    # 修正（層2）：書き込みも、鍵のテナントと宛先テナントが一致し create の scope を持つ場合だけ。
+    # 店頭公開の publishable 鍵は予約受信用（orders）だけに限定し、catalog 等の改ざんを防ぐ。
     if key["key_kind"] not in ("publishable", "server") or key["tenant_id"] != tenant_id or "create" not in key["scopes"]:
+        raise HTTPException(status_code=403, detail="forbidden")
+    if key["key_kind"] == "publishable" and name != "orders":
         raise HTTPException(status_code=403, detail="forbidden")
     if not get_collection(tenant_id, name):
         raise HTTPException(status_code=404, detail="not_found")
@@ -205,6 +208,8 @@ def provision_collection(
             raise HTTPException(status_code=404, detail="not_found")
         cur.execute("SELECT default_read_acl FROM lab_provision_template WHERE template_id = 1")
         acl = cur.fetchone()["default_read_acl"]
+        if contains_personal:
+            acl = "private"
         try:
             cur.execute(
                 "INSERT INTO lab_collections (tenant_id, collection_name, read_acl, contains_personal) VALUES (%s, %s, %s, %s)",
